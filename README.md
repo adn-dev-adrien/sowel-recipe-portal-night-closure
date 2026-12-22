@@ -111,6 +111,8 @@ Ce n'est pas une politesse, c'est une nécessité. Les deux échéances envoient
 
 Sur le fond aussi, c'est le bon choix : « ouvrir pour 15 minutes » est une demande explicite, faite à l'instant, par quelqu'un. Le mode armé est un réglage par défaut. L'explicite l'emporte. La vérification est refaite à l'échéance, au cas où la minuterie du portail serait armée après coup.
 
+Céder n'est pas oublier. Une fois l'échéance du cœur passée et la course terminée, la recette **revérifie** : portail toujours ouvert, elle le ferme. Cette attente survit à un redémarrage. Si l'impulsion du cœur est partie mais que le contact lit encore « ouvert », le portail peut être fermé sans que le contact le voie : la recette applique alors `doubtPolicy`. Si la minuterie est annulée, l'ouverture reprend son délai normal.
+
 ## La surveillance de nuit
 
 Fermer à 22 h 30 ne suffit pas à passer la nuit fermé. Entre `closingTime` et `watchUntil` (06:00 par défaut), une **vraie** ouverture — un front `fermé → ouvert`, donc une information fiable — réarme une fermeture après `reopenGrace` (10 min par défaut, le temps de rentrer la voiture et de décharger le coffre). Si le portail se referme tout seul pendant ce délai, la fermeture est annulée.

@@ -43,6 +43,7 @@ function buildCtx(options: {
   const state = new Map<string, unknown>();
   const logLines: string[] = [];
   const handlers: Array<(event: Record<string, unknown>) => void> = [];
+  const timerHandlers = new Map<string, (event: Record<string, unknown>) => void>();
 
   function emitState(value: PortalState): void {
     for (const handler of handlers) {
@@ -70,6 +71,7 @@ function buildCtx(options: {
     eventBus: {
       onType: (type: string, handler: (event: Record<string, unknown>) => void) => {
         if (type === "equipment.data.changed") handlers.push(handler);
+        else timerHandlers.set(type, handler);
         return () => {
           const i = handlers.indexOf(handler);
           if (i >= 0) handlers.splice(i, 1);
@@ -138,6 +140,23 @@ function buildCtx(options: {
     /** The core's own timed action (spec 174), armed from the portal's tile. */
     setCoreTimedAction: (expiresAt: string | null) => {
       coreTimedAction = expiresAt === null ? null : { expiresAt };
+    },
+    /** "Open for 15 min": the core opens the portal and holds a deadline. */
+    coreArm: (minutes: number) => {
+      const at = Date.now() + minutes * 60_000;
+      coreTimedAction = { expiresAt: new Date(at).toISOString() };
+      timerHandlers.get("equipment.timed_action.armed")?.({ equipmentId: PORTAL, expiresAt: at });
+    },
+    /** The core's deadline is reached: it forgets it, then sends its impulse. */
+    corePulse: (heard = true, lost = false) => {
+      coreTimedAction = null;
+      if (!lost) toggle();
+      if (heard) timerHandlers.get("equipment.timed_action.reverted")?.({ equipmentId: PORTAL });
+    },
+    /** The core's timer is given up, without an impulse. */
+    coreDisarm: () => {
+      coreTimedAction = null;
+      timerHandlers.get("equipment.timed_action.disarmed")?.({ equipmentId: PORTAL });
     },
     /** Someone really opens the portal: the contact leaves the reed for good. */
     openPortal: () => {
@@ -1084,6 +1103,184 @@ describe("auto-closing mode", () => {
     await settle(11 * 60_000);
     expect(h.orderCalls).toHaveLength(1);
     instance.stop();
+  });
+
+  describe("the closing time while the portal's own timer is running", () => {
+    // "Open for 15 min" pressed at 22:20; the core's deadline is 22:35.
+    const start = (detectsAfter = 0): ReturnType<typeof buildCtx> & { instance: { stop(): void } } => {
+      vi.setSystemTime(new Date("2026-08-29T22:20:00"));
+      const h = buildCtx({ physical: "closed", detectsAfter });
+      const instance = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      h.setCoreTimedAction(new Date("2026-08-29T22:35:00").toISOString());
+      h.openPortal();
+      return { ...h, instance };
+    };
+
+    it("sends no impulse of its own, so the core's pulse is not the second one", async () => {
+      const h = start();
+      await settle(11 * 60_000); // 22:31, past the closing time
+      expect(h.orderCalls).toHaveLength(0);
+
+      // The core's pulse closes the portal and the contact sees it.
+      h.corePulse();
+      await settle(30 * 60_000);
+      expect(h.physicalState()).toBe("closed");
+      expect(h.orderCalls).toHaveLength(0);
+      expect(h.state.get("belief")).toBe("closed");
+      h.instance.stop();
+    });
+
+    it("closes the portal itself if the core's pulse never took", async () => {
+      const h = start();
+      await settle(11 * 60_000);
+      expect(h.orderCalls).toHaveLength(0);
+
+      // The deadline passes and the core forgets it, but the portal is still open.
+      h.setCoreTimedAction(null);
+      await settle(10 * 60_000);
+      expect(h.orderCalls).toHaveLength(1);
+      expect(h.physicalState()).toBe("closed");
+      expect(h.state.get("belief")).toBe("closed");
+      h.instance.stop();
+    });
+
+    it("ends closed when the core's pulse closed it and the contact stays blind", async () => {
+      const h = start(Infinity);
+      await settle(15 * 60_000);
+      h.corePulse();
+      await settle(30 * 60_000);
+      expect(h.physicalState()).toBe("closed");
+      expect(h.state.get("alarm")).toBe(true);
+      h.instance.stop();
+    });
+
+    it("does not pulse a portal the core has just set in motion at the closing time", async () => {
+      const h = start();
+      await settle(10 * 60_000 - 10_000); // 22:29:50
+      h.corePulse();
+      await settle(30 * 60_000);
+      expect(h.orderCalls).toHaveLength(0);
+      expect(h.physicalState()).toBe("closed");
+      h.instance.stop();
+    });
+
+    it("resumes the re-check after a restart, when the core's pulse was lost", async () => {
+      const h = start();
+      await settle(13 * 60_000); // 22:33
+      h.instance.stop();
+      await settle(3 * 60_000);
+      h.setCoreTimedAction(null);
+      const next = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      await settle(10 * 60_000);
+      expect(h.orderCalls).toHaveLength(1);
+      expect(h.physicalState()).toBe("closed");
+      next.stop();
+    });
+
+    it("leaves a new opening its own delay", async () => {
+      const h = start();
+      await settle(15 * 60_000);
+      h.corePulse();
+      await settle(45_000); // closed and seen; the re-check is due in seconds
+      h.openPortal();
+      await settle(5 * 60_000);
+      expect(h.orderCalls).toHaveLength(0);
+      await settle(10 * 60_000);
+      expect(h.orderCalls).toHaveLength(1);
+      expect(h.physicalState()).toBe("closed");
+      h.instance.stop();
+    });
+
+    // 23:00, night watch: "open 15 min" is pressed on the tile.
+    const lateOpening = async (): Promise<ReturnType<typeof start>> => {
+      const h = start();
+      h.setCoreTimedAction(null);
+      h.setSensor("closed");
+      await settle(40 * 60_000);
+      h.coreArm(15);
+      h.openPortal();
+      await settle(15 * 60_000);
+      expect(h.orderCalls).toHaveLength(0);
+      return h;
+    };
+
+    it("closes a late opening whose core pulse was lost", async () => {
+      const h = await lateOpening();
+      h.corePulse(true, true);
+      await settle(5 * 60_000);
+      expect(h.physicalState()).toBe("closed");
+      h.instance.stop();
+    });
+
+    it("closes a late opening after its own delay when the timer is given up", async () => {
+      const h = await lateOpening();
+      h.coreDisarm();
+      await settle(5 * 60_000);
+      expect(h.orderCalls).toHaveLength(0);
+      await settle(10 * 60_000);
+      expect(h.orderCalls).toHaveLength(1);
+      expect(h.physicalState()).toBe("closed");
+      h.instance.stop();
+    });
+
+    it.each([22 * 60 + 28, 22 * 60 + 33])(
+      "does not re-open after a restart that missed the core's pulse (stopped at minute %i)",
+      async (minute) => {
+        vi.setSystemTime(new Date("2026-08-29T22:20:00"));
+        const h = buildCtx({ physical: "closed", detectsAfter: Infinity });
+        const first = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+        h.coreArm(minute < 22 * 60 + 30 ? 9 : 15);
+        h.openPortal();
+        await settle((minute - 22 * 60 - 20) * 60_000);
+        first.stop();
+        await settle(2 * 60_000);
+        h.corePulse(false); // the core is up before the recipe listens
+        const next = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+        await settle(30 * 60_000);
+        expect(h.physicalState()).toBe("closed");
+        next.stop();
+      },
+    );
+
+    it("waits when the closing time falls while the core is sending its pulse", async () => {
+      vi.setSystemTime(new Date("2026-08-29T22:20:00"));
+      const h = buildCtx({ physical: "closed", detectsAfter: Infinity });
+      const instance = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      h.coreArm(10);
+      h.openPortal();
+      await settle(10 * 60_000 - 1_000);
+      h.setCoreTimedAction(null); // the row goes first…
+      await settle(2_000); // …22:30 passes…
+      expect(h.orderCalls).toHaveLength(0);
+      h.corePulse(); // …then the pulse.
+      await settle(30 * 60_000);
+      expect(h.physicalState()).toBe("closed");
+      instance.stop();
+    });
+
+    it("does not wait for a deadline that was given up", async () => {
+      const h = start();
+      h.setCoreTimedAction(new Date("2026-08-30T01:20:00").toISOString());
+      await settle(20 * 60_000); // 22:40
+      expect(h.orderCalls).toHaveLength(0);
+      h.coreDisarm();
+      await settle(3 * 60_000);
+      expect(h.orderCalls).toHaveLength(1);
+      expect(h.physicalState()).toBe("closed");
+      h.instance.stop();
+    });
+
+    it("waits again if the core re-arms its timer, and stop() cancels the re-check", async () => {
+      const h = start();
+      await settle(11 * 60_000);
+      h.setCoreTimedAction(new Date("2026-08-29T23:30:00").toISOString());
+      await settle(30 * 60_000); // 23:01: the first re-check found a new deadline
+      expect(h.orderCalls).toHaveLength(0);
+      h.instance.stop();
+      h.setCoreTimedAction(null);
+      await settle(2 * 3600_000);
+      expect(h.orderCalls).toHaveLength(0);
+    });
   });
 
   it("stop() clears the schedule timers", async () => {

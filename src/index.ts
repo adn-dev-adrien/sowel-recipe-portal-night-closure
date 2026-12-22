@@ -251,6 +251,9 @@ export type AutoCloseMode = "off" | "on";
 /** Margin added to the travel time before reading the contact back. */
 const CONFIRM_MARGIN_MS = 10_000;
 
+/** A re-check of the core's deadline older than this is dropped at start-up: that night is over. */
+const CORE_RECHECK_MAX_AGE_MS = 12 * 3_600_000;
+
 const MODE_OPTIONS = [
   { value: "pulse_toggle", label: "Impulse (sequential toggle)" },
   { value: "pulse_autoclose", label: "Impulse + automatic re-closing" },
@@ -780,6 +783,13 @@ export function createRecipe(): RecipeDefinition {
       let autoClose: AutoCloseMode = "off";
 
       let dailyTimer: ReturnType<typeof setTimeout> | null = null;
+      /** Re-check after the core's own timer, when it held the closing time. */
+      let coreRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+      /** The re-check above serves the closing time, not just a late opening. */
+      let coreRecheckClosing = false;
+      /** When the core's timer is due, or pulsed the portal (epoch ms). It
+       *  outlives the core's own row, which goes before the pulse does. */
+      let coreDueAt: number | null = null;
       let watchEndTimer: ReturnType<typeof setTimeout> | null = null;
       let armTimer: ReturnType<typeof setTimeout> | null = null;
       let disarmTimer: ReturnType<typeof setTimeout> | null = null;
@@ -884,6 +894,7 @@ export function createRecipe(): RecipeDefinition {
         ctx.state.set("lastConfirmedAt", new Date().toISOString());
         // Cancel before publishing: the summary reads the pending timer.
         clearReopen();
+        settleCore();
         setAlarm(false);
         publish();
         if (clearing) ctx.log(`${portalName()} : fermeture confirmée par le capteur, alerte levée`);
@@ -1117,12 +1128,70 @@ export function createRecipe(): RecipeDefinition {
         if (dailyTimer) clearTimeout(dailyTimer);
         dailyTimer = setTimeout(() => {
           dailyTimer = null;
-          runClosure(`Heure de fermeture (${closingTime})`, belief === "open").catch((err) =>
-            ctx.logger.error({ err }, "portal-night-closure: closing sequence failed"),
-          );
+          closeAtScheduledTime();
           armDaily();
         }, msUntilTime(closingTime));
         ctx.state.set("nextClosing", closingTime);
+      }
+
+      /**
+       * The closing time, unless the core holds a deadline on the portal: its
+       * pulse would land after ours and RE-OPEN the portal for the night. Give
+       * way, then look again once that deadline (and the travel) has passed —
+       * if the core's pulse never took, the portal is still open and ours is
+       * the one that closes it. runClosure already settles on a closed contact.
+       */
+      function closeAtScheduledTime(): void {
+        closeOnceCoreIsDone(true);
+      }
+
+      /** @param closing the closing time, as opposed to a late opening. */
+      function closeOnceCoreIsDone(closing: boolean): void {
+        if (stopped) return;
+        const reason = closing
+          ? `Heure de fermeture (${closingTime})`
+          : autoClose === "on"
+            ? "Mode fermeture automatique"
+            : "Portail rouvert pendant la nuit";
+        const busyUntil = coreBusyUntil();
+        if (busyUntil !== null) {
+          const core = coreDeadline();
+          if (core !== null) {
+            ctx.log(
+              `${reason} : la minuterie du portail est armée (échéance ${core}) — la recette la laisse fermer et revérifie ensuite`,
+            );
+          }
+          armCoreRecheck(busyUntil, closing);
+          return;
+        }
+        clearCoreRecheck();
+        // Only an observed opening the core has not pulsed since is a certainty.
+        runClosure(reason, belief === "open").catch((err) =>
+          ctx.logger.error({ err }, "portal-night-closure: closing sequence failed"),
+        );
+      }
+
+      /** Persisted: a restart during the wait must not leave the portal open. */
+      function armCoreRecheck(at: number, closing: boolean): void {
+        // A late opening never downgrades a closing time already waiting.
+        const forClosing = closing || (coreRecheckTimer !== null && coreRecheckClosing);
+        clearCoreRecheck();
+        coreRecheckClosing = forClosing;
+        ctx.state.set("coreRecheck", { at, closing: forClosing });
+        coreRecheckTimer = setTimeout(() => {
+          clearCoreRecheck();
+          // Someone has opened it since: that opening has its own closure
+          // pending, with the delay it was promised.
+          if (stopped || reopenTimer) return;
+          if (!forClosing && (!watchActive() || readPortal() === "closed")) return;
+          closeOnceCoreIsDone(forClosing);
+        }, at - Date.now());
+      }
+
+      function clearCoreRecheck(): void {
+        if (coreRecheckTimer) clearTimeout(coreRecheckTimer);
+        coreRecheckTimer = null;
+        ctx.state.set("coreRecheck", null);
       }
 
       function armWatchEnd(): void {
@@ -1170,6 +1239,29 @@ export function createRecipe(): RecipeDefinition {
         return typeof expiresAt === "string" ? expiresAt : null;
       }
 
+      function setCoreDue(at: number | null): void {
+        coreDueAt = at;
+        ctx.state.set("coreDueAt", at);
+      }
+
+      /** The contact moved after the core's pulse: that pulse is history. */
+      function settleCore(): void {
+        if (coreDueAt !== null && coreDueAt <= Date.now()) setCoreDue(null);
+      }
+
+      /** Until when the core's timer, or the travel it started, owns the portal. */
+      function coreBusyUntil(): number | null {
+        const now = Date.now();
+        const core = coreDeadline();
+        if (core !== null) {
+          const due = Date.parse(core);
+          return Math.max(now, Number.isFinite(due) ? due : 0) + settleMs();
+        }
+        if (coreDueAt === null) return null;
+        const until = Math.min(coreDueAt, now) + settleMs();
+        return until > now ? until : null;
+      }
+
       function clearReopen(): void {
         if (reopenTimer) {
           clearTimeout(reopenTimer);
@@ -1182,11 +1274,12 @@ export function createRecipe(): RecipeDefinition {
         const armedByMode = autoClose === "on";
         clearReopen();
 
-        const core = coreDeadline();
-        if (core !== null) {
+        const busyUntil = coreBusyUntil();
+        if (busyUntil !== null) {
+          armCoreRecheck(busyUntil, false);
           publish();
           ctx.log(
-            `${portalName()} ouvert — la minuterie du portail est déjà armée (échéance ${core}), la recette la laisse fermer`,
+            `${portalName()} ouvert — la minuterie du portail est déjà armée, la recette la laisse fermer et revérifie ensuite`,
           );
           return;
         }
@@ -1200,29 +1293,14 @@ export function createRecipe(): RecipeDefinition {
             publish();
             return;
           }
-          // Re-checked here too: the portal's own timer may have been armed
-          // from its tile after this closure was scheduled.
-          const core = coreDeadline();
-          if (core !== null) {
-            publish();
-            ctx.log(
-              `${portalName()} : minuterie du portail armée entre-temps (échéance ${core}) — la recette la laisse fermer`,
-            );
-            return;
-          }
           if (readPortal() === "closed") {
             markConfirmedClosed();
             return;
           }
-          // Read now, not at arming time: the mode may have been switched off
-          // while the night watch kept the closure alive, and the journal
-          // should name the reason that actually survived.
-          runClosure(
-            autoClose === "on" ? "Mode fermeture automatique" : "Portail rouvert pendant la nuit",
-            true,
-          ).catch((err) =>
-            ctx.logger.error({ err }, "portal-night-closure: re-closing sequence failed"),
-          );
+          // The portal's own timer may have been armed from its tile since, and
+          // the mode switched off while the night watch kept this closure alive:
+          // both are read now, not at arming time.
+          closeOnceCoreIsDone(false);
         }, reopenGraceMs);
         // Feeds the amber countdown on the recipe row and on the tile.
         ctx.state.set("timerExpiresAt", new Date(Date.now() + reopenGraceMs).toISOString());
@@ -1305,6 +1383,7 @@ export function createRecipe(): RecipeDefinition {
         if (next === "open" && settled === "closed") {
           belief = "open";
           confirmed = false;
+          settleCore();
           publish();
           if (watchActive() && !sequenceRunning) armReopen();
         } else {
@@ -1325,6 +1404,23 @@ export function createRecipe(): RecipeDefinition {
         // `closed` we never confirmed is not worth trusting after a restart.
         belief = ctx.state.get("belief") === "open" ? "open" : "doubt";
         confirmed = false;
+      }
+
+      // The core starts before the recipes: a deadline that passed while this one
+      // was not listening may have pulsed the portal just now, unseen.
+      const core = coreDeadline();
+      const persistedDue = ctx.state.get("coreDueAt");
+      if (core !== null) {
+        setCoreDue(Date.parse(core));
+      } else if (
+        initial !== "closed" &&
+        typeof persistedDue === "number" &&
+        persistedDue <= Date.now()
+      ) {
+        setCoreDue(Date.now());
+        belief = "doubt";
+      } else {
+        setCoreDue(null);
       }
 
       // The mode survives a restart. A schedule outranks what was persisted:
@@ -1352,6 +1448,14 @@ export function createRecipe(): RecipeDefinition {
         }
       }
 
+      // The one closure a restart does resume: it was already decided, and only
+      // waiting for the core's timer. Never sooner than a travel from now, the
+      // core may have pulsed the portal while starting.
+      const recheck = ctx.state.get("coreRecheck") as { at: number; closing: boolean } | null;
+      if (recheck && Date.now() - recheck.at < CORE_RECHECK_MAX_AGE_MS) {
+        armCoreRecheck(Math.max(recheck.at, Date.now() + settleMs()), recheck.closing);
+      }
+
       armDaily();
       armWatchEnd();
       armAutoCloseOn();
@@ -1362,6 +1466,41 @@ export function createRecipe(): RecipeDefinition {
         if (event.alias !== "state") return;
         const raw = event.value;
         onPortalState(raw === "closed" ? "closed" : raw === "open" ? "open" : "unknown");
+      });
+
+      const unsubArmed = ctx.eventBus.onType("equipment.timed_action.armed", (event) => {
+        if (event.equipmentId === portalId) setCoreDue(event.expiresAt as number);
+      });
+
+      const unsubReverted = ctx.eventBus.onType("equipment.timed_action.reverted", (event) => {
+        if (event.equipmentId !== portalId) return;
+        setCoreDue(Date.now());
+        // From here a contact reading open no longer proves the portal is: it
+        // may have closed short of the reed, and an impulse would re-open it.
+        if (belief === "open") {
+          belief = "doubt";
+          publish();
+        }
+      });
+
+      // The core's pulse never left: an observed opening is still one.
+      const unsubFailed = ctx.eventBus.onType("equipment.timed_action.failed", (event) => {
+        if (event.equipmentId === portalId) setCoreDue(null);
+      });
+
+      // Given up: no need to wait for the old deadline. The closing time goes
+      // ahead, after a travel in case an order has just moved the portal; an
+      // opening the timer was holding gets the delay it would have had.
+      const unsubDisarmed = ctx.eventBus.onType("equipment.timed_action.disarmed", (event) => {
+        if (event.equipmentId !== portalId) return;
+        setCoreDue(null);
+        if (!coreRecheckTimer) return;
+        if (coreRecheckClosing) {
+          armCoreRecheck(Date.now() + settleMs(), true);
+        } else {
+          clearCoreRecheck();
+          if (belief === "open" && watchActive() && !sequenceRunning) armReopen();
+        }
       });
 
       ctx.log(
@@ -1377,6 +1516,8 @@ export function createRecipe(): RecipeDefinition {
         stop(): void {
           stopped = true;
           if (dailyTimer) clearTimeout(dailyTimer);
+          if (coreRecheckTimer) clearTimeout(coreRecheckTimer);
+          coreRecheckTimer = null;
           if (watchEndTimer) clearTimeout(watchEndTimer);
           if (reopenTimer) clearTimeout(reopenTimer);
           if (armTimer) clearTimeout(armTimer);
@@ -1388,6 +1529,10 @@ export function createRecipe(): RecipeDefinition {
           disarmTimer = null;
           cancelSleep();
           unsub();
+          unsubArmed();
+          unsubReverted();
+          unsubFailed();
+          unsubDisarmed();
           ctx.state.set("status", "idle");
           ctx.state.set("timerExpiresAt", null);
           ctx.log("Recette arrêtée — le portail n'est pas manœuvré");
